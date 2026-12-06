@@ -15,6 +15,9 @@ This document tracks all active, in-progress, completed, and backlog tasks for t
 
 ### ✅ Completed Tasks
 
+- [x] **Staff image upload errors** — Validate both images, roll back staff creation on failure, and show specific errors for invalid files and oversized requests.
+- [x] **Docker media ownership** — Assign the full media mount to the app user during initialization so legacy uploads and directories have consistent ownership.
+
 - [x] **Browser error pages** — Integrated branded 400, 403, 404, 500, and CSRF pages and verified their HTTP responses with debug disabled.
 
 - [x] **Authenticated media delivery**: Serve existing and new uploads in production with session authentication and path protections.
@@ -74,6 +77,7 @@ This document tracks all active, in-progress, completed, and backlog tasks for t
 ### 📌 Backlog & Future Enhancements
 
 #### High Priority
+- [ ] **VPS staff upload incident** — Apply the directory ownership repair and verify staff creation on the VPS.
 - [ ] **Deconstruct `home/apiView.py`**:
   - Break down the ~147 KB file into organized domain modules:
     - `home/api/collections.py`
@@ -85,6 +89,7 @@ This document tracks all active, in-progress, completed, and backlog tasks for t
   - Add lightweight probe validating database connection and Redis availability for container orchestrators.
 
 #### Medium Priority
+- [ ] **PWA manifest icons** — VPS logs show browsers resolving relative icon paths below the current page and receiving 404s.
 - [ ] **Celery / Redis Task Queue Integration**:
   - Migrate polling logic from standalone `sms_worker.py` to Celery or Django-Q background tasks.
 - [ ] **REST API Token Authentication**:
@@ -107,3 +112,5 @@ This document tracks all active, in-progress, completed, and backlog tasks for t
 3. **Branch Hygiene**: Never commit unverified tasks directly to `master`. Work on feature branches.
 
 - [x] Align local and container media roots with Hansika.
+
+- [x] Offer Proprietor Admin during staff creation and editing, with full Admin access and exclusive collection approval rights and no deployment migration.

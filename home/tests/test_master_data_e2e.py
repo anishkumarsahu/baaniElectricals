@@ -1,3 +1,10 @@
+import errno
+from pathlib import Path
+from unittest.mock import patch
+
+from django.contrib.auth.models import User
+from django.core.files.uploadedfile import SimpleUploadedFile
+
 from home.models import Bank, Party, PartyGroup, StaffGroup, StaffUser
 from home.tests.base import BaseTestCase
 
@@ -157,6 +164,63 @@ class MasterDataIntegrationTests(BaseTestCase):
         self.assertEqual(del_resp.json(), {'message': 'success'})
         staff.refresh_from_db()
         self.assertTrue(staff.isDeleted)
+
+    def test_proprietor_admin_assignment_without_seed_data(self):
+        self.assertFalse(StaffGroup.objects.filter(name='Proprietor Admin').exists())
+        self.assertContains(self.client.get('/user_list/'), 'value="Proprietor Admin"', count=2)
+        payload = {
+            'CompanyUserName': 'Proprietor', 'UserGroup': 'Proprietor Admin',
+            'UserStatus': 'Active', 'UserPwd': 'ProprietorPass123!',
+        }
+        response = self.client.post('/api/add_staff_api/', {
+            **payload, 'imageUpload': self.create_dummy_image(),
+            'imageUploadID': self.create_dummy_image('id.jpg'),
+        })
+        self.assertEqual(response.json(), {'message': 'success'})
+        staff = StaffUser.objects.get(name='Proprietor')
+
+        def check_role(role, expected_groups):
+            staff.refresh_from_db()
+            self.assertEqual(staff.group, role)
+            self.assertSetEqual(set(staff.user_ID.groups.values_list('name', flat=True)), expected_groups)
+
+        check_role('Proprietor Admin', {'Admin', 'Proprietor Admin'})
+        for role, expected in [('Collection', {'Collection'}), ('Proprietor Admin', {'Admin', 'Proprietor Admin'})]:
+            response = self.client.post('/api/edit_staff_api/', {
+                **payload, 'EditUserId': staff.pk, 'UserGroup': role,
+            })
+            self.assertEqual(response.json(), {'message': 'success'})
+            check_role(role, expected)
+
+    def test_staff_creation_rejects_an_invalid_id_proof(self):
+        response = self.client.post('/api/add_staff_api/', {
+            'imageUpload': self.create_dummy_image('invalid_proof_photo.jpg'),
+            'imageUploadID': SimpleUploadedFile('invalid_proof_id.jpg', b'invalid image', content_type='image/jpeg'),
+        })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('ID proof', response.json()['detail'])
+        self.assertEqual(list(Path(self.temp_media).rglob('invalid_proof_*')), [])
+
+    def test_staff_creation_rolls_back_when_writing_image_variations_fails(self):
+        with patch(
+            'stdimage.models.StdImageFieldFile.render_variations',
+            side_effect=PermissionError(errno.EACCES, 'Permission denied'),
+        ), self.assertLogs('home.apiView', level='ERROR') as logs:
+            response = self.client.post('/api/add_staff_api/', {
+                'CompanyUserName': 'Failed Upload',
+                'UserGroup': 'Collection',
+                'UserPwd': 'StaffSecretPassword123!',
+                'imageUpload': self.create_dummy_image('failed_save_photo.jpg'),
+                'imageUploadID': self.create_dummy_image('failed_save_id.jpg'),
+            })
+
+        self.assertEqual(response.status_code, 500)
+        self.assertIn('could not save the staff images', response.json()['detail'])
+        self.assertIn(f'errno={errno.EACCES}', logs.output[0])
+        self.assertFalse(StaffUser.objects.filter(name='Failed Upload').exists())
+        self.assertFalse(User.objects.filter(username__startswith='USER').exists())
+        self.assertEqual(list(Path(self.temp_media).rglob('failed_save_*')), [])
 
     def test_party_lifecycle_and_created_by_audit(self):
         pg = PartyGroup.objects.create(name="Retailers")

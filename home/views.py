@@ -15,6 +15,7 @@ from django.views.decorators.csrf import csrf_exempt
 from activation.models import *
 from activation.views import is_activated
 from .models import *
+from .roles import PROPRIETOR_ADMIN, request_group_names
 
 
 # def login_or_logout(request, type):
@@ -29,17 +30,11 @@ from .models import *
 #         pass
 
 
-def _request_group_names(request):
-    if not hasattr(request, "_group_name_cache"):
-        request._group_name_cache = set(request.user.groups.values_list('name', flat=True))
-    return request._group_name_cache
-
-
 def check_group(*group_names):
     def _check_group(view_func):
         @wraps(view_func)
         def wrapper(request, *args, **kwargs):
-            if _request_group_names(request).intersection(group_names):
+            if request_group_names(request).intersection(group_names):
                 return view_func(request, *args, **kwargs)
             return redirect('/')
 
@@ -74,7 +69,7 @@ def check_two_group(*group_names):
     def _check_group(view_func):
         @wraps(view_func)
         def wrapper(request, *args, **kwargs):
-            if _request_group_names(request).intersection(group_names):
+            if request_group_names(request).intersection(group_names):
                 return view_func(request, *args, **kwargs)
             return redirect('/')
 
@@ -112,10 +107,11 @@ def collection_home(request):
 @check_two_group('Admin', 'Moderator')
 @is_activated()
 def user_list(request):
-    groups = StaffGroup.objects.filter(isDeleted__exact=False).order_by('name')
+    groups = set(StaffGroup.objects.filter(isDeleted=False, name__isnull=False).values_list('name', flat=True))
+    groups.add(PROPRIETOR_ADMIN)
     party_groups = PartyGroup.objects.filter(isDeleted__exact=False).order_by('name')
     context = {
-        'groups': groups,
+        'groups': sorted(groups, key=str.casefold),
         'party_groups': party_groups
     }
     return render(request, 'home/admin/userList.html', context)
@@ -177,7 +173,7 @@ def postLogin(request):
 
         if user is not None:
             login(request, user)
-            user_groups = _request_group_names(request)
+            user_groups = request_group_names(request)
             allowed_groups = ['Admin', 'Moderator', 'Collection', 'NormalStaff', 'CashCounter', 'SalesAdmin',
                               'Customer']
             if any(group in user_groups for group in allowed_groups):
@@ -189,7 +185,7 @@ def postLogin(request):
 #
 def homepage(request):
     if request.user.is_authenticated:
-        user_groups = _request_group_names(request)
+        user_groups = request_group_names(request)
         if 'Admin' in user_groups or 'Moderator' in user_groups:
             return redirect('/admin_home/')
         elif 'Collection' in user_groups:

@@ -73,7 +73,7 @@ sequenceDiagram
     actor Staff as Field Staff (Mobile PWA)
     participant Django as Django App (home)
     participant DB as Database
-    actor Admin as Admin / SalesAdmin
+    actor Admin as Proprietor Admin
     participant Worker as sms_worker.py
     participant WA as WhatsApp Gateway
     actor Customer as Party / Customer
@@ -84,7 +84,7 @@ sequenceDiagram
 
     Admin->>Django: Review Collection in /collection_list/
     Admin->>Django: Approve Collection (/api/approve_collection/)
-    Django->>DB: Update Collection (isApproved=True, approvedBy=Admin, approvedOn=Now)
+    Django->>DB: Update Collection (isApproved=True, approvedBy=Proprietor Admin)
     Django->>DB: Create WhatsappMessageStatus record (Pending)
 
     Worker->>Django: Poll /api/get_all_unsent_messages/
@@ -111,6 +111,29 @@ sequenceDiagram
     Django->>DB: Insert CashCounter & CollectionCashCounter records
     Django->>Weasy: Render HTML invoice template to PDF
     Django-->>Counter: Stream PDF Invoice / Receipt for customer
+```
+
+### 3. Staff Creation
+
+```mermaid
+sequenceDiagram
+    actor Operator as Admin or Moderator
+    participant Django
+    participant DB as Database
+    participant Media as Media Storage
+
+    Operator->>Django: Submit staff details, photo, and ID proof
+    Django->>Django: Check access and validate both images
+    Django->>DB: Create login and assign group in a transaction
+    Django->>Media: Save images and variations
+    alt Staff creation succeeds
+        Django->>DB: Commit login and staff profile
+        Django-->>Operator: Confirm staff creation
+    else Staff creation fails
+        Django->>DB: Roll back database changes
+        Django->>Media: Attempt cleanup of newly saved images
+        Django-->>Operator: Report the failure
+    end
 ```
 
 ---
@@ -287,3 +310,4 @@ Docker releases build a uniquely tagged image, validate migration drift, stop ap
 Uploaded media is streamed by Django to authenticated active session users from the existing media bind mount, including when DEBUG is disabled. WhiteNoise handles static files.
 
 - Authenticated media requests read from the sibling media_cdn directory locally or the persistent host bind mount at /media_cdn in Docker.
+- Docker storage initialization prepares `/media_cdn/photo/img` and assigns ownership of the entire media mount to UID and GID `10001` without following symlinks. It sets directory modes on the media root and staff upload directories. Archived media files retain their permission modes.

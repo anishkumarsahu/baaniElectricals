@@ -73,7 +73,8 @@ This document serves as persistent operational memory for the **Baani Electrical
 - **Resilience**: Configured with exponential delays and environment-driven URLs to prevent gateway rate-limiting.
 
 ### 6. Role-Based Access via Django User Groups
-- Group memberships are cached on the `request` object (`_request_group_names(request)`) to avoid redundant database queries per view execution.
+- Proprietor Admin is a separately assignable staff group. It inherits Admin access. Only explicit Proprietor Admin membership enables manual and automatic collection approval. Ordinary Admin entries stay pending. The staff form always offers the role. Saving it creates the Django group on demand and assigns both Proprietor Admin and Admin memberships so Django permissions follow subsequent Admin changes.
+- Group memberships are cached on the `request` object (`request_group_names(request)`) to avoid redundant database queries per view execution.
 - Decorators in `home/views.py`:
   - `@check_group(*group_names)`: Checks if current user belongs to at least one of the specified groups.
   - `@check_two_group(group1, group2)`: Historical shortcut decorator for binary group validation.
@@ -141,3 +142,6 @@ This document serves as persistent operational memory for the **Baani Electrical
 - Uploaded media is served directly by Django in production and development to authenticated active session users, with path containment and private response headers. Baani does not provide Hansika’s JWT authentication. Existing media paths and bind mounts are unchanged.
 
 - Local uploads default to the sibling media_cdn directory. Compose mounts the existing host media directory at /media_cdn.
+
+- Staff creation validates the photo and ID proof before writing, then saves the login, group assignment, and staff profile in one transaction. Failed saves attempt to remove newly written media. The form reports oversized requests and image validation errors, and storage failures log the error type and errno without the image filename.
+- The VPS web process runs as `10001:10001`. The media root was writable, but the existing root-owned `photo/img` directory was not. Docker storage initialization now assigns ownership of the full Baani media mount to the app user without following symlinks.

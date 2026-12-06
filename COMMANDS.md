@@ -265,3 +265,37 @@ resource limits. `PORT` changes the published host port; Gunicorn listens on 800
 inside the container. `./start.sh --help` lists the local launcher options.
 
 - Set MEDIA_DATA_DIR to the host directory containing photo/img to use an alternate Docker upload archive. For local Django, set MEDIA_ROOT to that directory.
+
+### Diagnose staff image uploads on the VPS
+
+After reproducing the failure, check the HTTP status of `/api/add_staff_api/`
+in the browser Network panel. A 413 means the request exceeded a body size limit.
+Check the reverse proxy limit against the combined size of the photo and ID proof.
+Older releases return a 20-byte `{"message": "error"}` body with HTTP 200
+when Django catches a staff creation exception.
+For a server error, check the application logs using the active deployment setup.
+
+```bash
+docker compose logs --since=10m web
+docker compose exec -T web sh -c 'id; ls -ldn /media_cdn /media_cdn/photo /media_cdn/photo/img; test -w /media_cdn/photo/img'
+```
+
+For a systemd deployment, substitute the actual unit name.
+
+```bash
+sudo journalctl -u YOUR_BAANI_SERVICE --since '10 minutes ago' --no-pager
+```
+
+`Staff image save failed` with `errno=13` indicates denied access. The storage
+initializer assigns ownership of the full `/media_cdn` mount to the web user
+without following symlinks. Use a media directory dedicated to this app. To apply
+the same ownership repair on an older running deployment, run this from the
+active Compose project.
+
+```bash
+docker compose exec -T --user 0:0 web chown -hR -P 10001:10001 /media_cdn
+docker compose exec -T web sh -ec 'test -w /media_cdn/photo/img && echo upload-directory-writable'
+```
+
+Retry Add User after the write check passes. The ownership change takes effect
+without restarting the container.

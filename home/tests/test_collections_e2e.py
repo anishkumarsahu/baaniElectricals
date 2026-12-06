@@ -99,6 +99,10 @@ class CollectionIntegrationTests(BaseTestCase):
         collection = Collection.objects.filter(partyID=self.party, modeOfPayment='Online').latest('id')
         self.assertEqual(collection.paidAmount, 25000.0)
 
+        self.assertFalse(collection.isApproved)
+        self.assertIsNone(collection.approvedBy)
+        self.mock_send_msg.assert_not_called()
+
         # 2. Admin Edit Collection
         edit_resp = self.client.post('/api/edit_collection_by_admin_api/', {
             'ID': str(collection.pk),
@@ -118,7 +122,7 @@ class CollectionIntegrationTests(BaseTestCase):
         self.assertEqual(collection.paidAmount, 26500.0)
         self.assertEqual(collection.remark, 'Adjusted for GST rounding')
 
-    def test_collection_approval_workflow_and_receipt_trigger(self):
+    def test_admin_cannot_approve_collection_or_send_receipt(self):
         # Create unapproved collection
         collection = Collection.objects.create(
             partyID=self.party,
@@ -134,13 +138,36 @@ class CollectionIntegrationTests(BaseTestCase):
         approve_resp = self.client.post('/api/approve_collection/', {
             'userID': str(collection.pk)
         })
-        self.assertEqual(approve_resp.status_code, 200)
-        self.assertEqual(approve_resp.json(), {'message': 'success'})
-
+        self.assertRedirects(approve_resp, '/', fetch_redirect_response=False)
         collection.refresh_from_db()
+        self.assertFalse(collection.isApproved)
+        self.assertIsNone(collection.approvedBy)
+        self.mock_send_msg.assert_not_called()
+
+    def test_proprietor_admin_can_create_and_approve_collections(self):
+        proprietor, staff = self.create_staff("proprietor", group_name="Proprietor Admin")
+        self.client.force_login(proprietor)
+        self.assertContains(self.client.get('/user_list/'), 'value="Proprietor Admin"')
+        response = self.client.post('/api/add_collection_by_admin_api/', {
+            'party': f"{self.party.name}@{self.party.pk}",
+            'paymentMode': 'Cash',
+            'amountPaid': '1500',
+            'collectDate': self.today.strftime('%d/%m/%Y'),
+            'lat': '0',
+            'lng': '0',
+        })
+        self.assertEqual(response.json(), {'message': 'success'})
+        collection = Collection.objects.get(collectedBy=staff)
         self.assertTrue(collection.isApproved)
-        self.assertEqual(collection.approvedBy, self.admin_staff)
-        # Verify receipt dispatch was triggered
+        self.assertEqual(collection.approvedBy, staff)
+
+        pending = Collection.objects.create(partyID=self.party, collectedBy=self.staff_profile,
+                                            collectionDateTime=datetime.datetime.now())
+        response = self.client.post('/api/approve_collection/', {'userID': pending.pk})
+        self.assertEqual(response.json(), {'message': 'success'})
+        pending.refresh_from_db()
+        self.assertTrue(pending.isApproved)
+        self.assertEqual(pending.approvedBy, staff)
         self.mock_send_msg.assert_called()
 
     def test_collection_soft_delete_invariant(self):

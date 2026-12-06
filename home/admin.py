@@ -2,6 +2,7 @@ from django.contrib import admin
 
 # Register your models here.
 from .models import *
+from .roles import PROPRIETOR_ADMIN, request_group_names
 
 
 class StaffGroupAdmin(admin.ModelAdmin):
@@ -43,6 +44,13 @@ admin.site.register(Party, PartyAdmin)
 
 
 class CollectionAdmin(admin.ModelAdmin):
+    def get_readonly_fields(self, request, obj=None):
+        fields = super().get_readonly_fields(request, obj)
+        if PROPRIETOR_ADMIN in request_group_names(request):
+            return fields
+        return (*fields, 'isApproved', 'approvedBy', 'approvedOn')
+
+
     search_fields = ['partyID', 'modeOfPayment', 'paidAmount', 'collectedBy', 'remark']
     list_display = ['partyID', 'modeOfPayment', 'paidAmount', 'collectionDateTime', 'remark', 'collectionAddress',
                     'collectedBy',
