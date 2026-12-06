@@ -369,6 +369,7 @@
 
             $.ajax({
                 url: "{% url 'homeApp:approve_collection' %}",
+                headers: {'X-CSRFToken': '{{ csrf_token }}'},
                 type: "post",
                 data: formdata,
                 contentType: false,

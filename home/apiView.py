@@ -1,3 +1,4 @@
+import logging
 import threading
 from datetime import datetime, timedelta
 
@@ -5,8 +6,10 @@ import requests
 from django.contrib.auth import authenticate, login
 from django.contrib.auth.models import Group
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q, Sum, Count
+from django.forms import ImageField
 from django.http import JsonResponse, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.template.loader import render_to_string
@@ -14,12 +17,17 @@ from django.utils.crypto import get_random_string
 from django.utils.html import escape
 from django.views.decorators.cache import cache_page
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
 from django_datatables_view.base_datatable_view import BaseDatatableView
 from weasyprint import CSS, HTML
 
+from activation.views import is_activated
 from home.models import *
+from home.roles import PROPRIETOR_ADMIN, request_group_names, set_staff_role
+from home.views import check_group
 
 BASE_URL_WHATSAPP = "https://bot.betablaster.in/api/"
+logger = logging.getLogger(__name__)
 
 
 class LocationThread(threading.Thread):
@@ -178,12 +186,6 @@ def _cash_counter_collection_list_base_qs():
     )
 
 
-def _request_group_names(request):
-    if not hasattr(request, "_group_name_cache"):
-        request._group_name_cache = set(request.user.groups.values_list('name', flat=True))
-    return request._group_name_cache
-
-
 def _get_party_cache_version():
     version = cache.get('party_list_cache_version')
     if version is None:
@@ -222,66 +224,65 @@ def send_whatsapp_message(number, message):
         msg.save()
 
 
-#
-@transaction.atomic
 @csrf_exempt
+@check_group('Admin', 'Moderator')
+@is_activated()
+@require_POST
 def add_staff_api(request):
-    if request.method == 'POST':
+    image_field = ImageField()
+    uploads = {}
+    for field, key, label in (
+        ('photo', 'imageUpload', 'staff photo'),
+        ('idProof', 'imageUploadID', 'ID proof'),
+    ):
+        upload = request.FILES.get(key)
         try:
-            CompanyUserName = request.POST.get("CompanyUserName")
-            UserPhoneNo = request.POST.get("UserPhoneNo")
-            UserEmail = request.POST.get("UserEmail")
-            UserAddress = request.POST.get("UserAddress")
-            UserGroup = request.POST.get("UserGroup")
-            UserStatus = request.POST.get("UserStatus")
-            UserPwd = request.POST.get("UserPwd")
-            # PartyGroup = request.POST.get("PartyGroup")
-            imageUpload = request.FILES["imageUpload"]
-            imageUploadID = request.FILES["imageUploadID"]
+            uploads[field] = image_field.clean(upload)
+        except ValidationError:
+            return JsonResponse({
+                'message': 'error',
+                'detail': f'Choose a valid image for the {label}. Try a JPEG or PNG file.',
+            }, status=400)
 
-            staff = StaffUser()
-            staff.photo = imageUpload
-            staff.idProof = imageUploadID
-            staff.name = CompanyUserName
-            staff.phone = UserPhoneNo
-            staff.email = UserEmail
-            staff.address = UserAddress
-            staff.group = UserGroup
-            staff.isActive = UserStatus
-            staff.userPassword = UserPwd
-            # try:
-            #     staff.partyGroupID_id = int(PartyGroup)
-            # except:
-            #     pass
-            staff.save()
+    group_name = request.POST.get('UserGroup')
+    password = request.POST.get('UserPwd')
+    staff = StaffUser(
+        **uploads,
+        name=request.POST.get('CompanyUserName'),
+        phone=request.POST.get('UserPhoneNo'),
+        email=request.POST.get('UserEmail'),
+        address=request.POST.get('UserAddress'),
+        group=group_name,
+        isActive=request.POST.get('UserStatus'),
+        userPassword=password,
+    )
+    image_files = (staff.photo, staff.idProof)
+    try:
+        with transaction.atomic():
             username = 'USER' + get_random_string(length=3, allowed_chars='1234567890')
-            while User.objects.select_related().filter(username__exact=username).count() > 0:
+            while User.objects.filter(username=username).exists():
                 username = 'USER' + get_random_string(length=5, allowed_chars='1234567890')
-            else:
-                new_user = User()
-                new_user.username = username
-                new_user.set_password(UserPwd)
-
-                new_user.save()
-                staff.username = username
-                staff.user_ID_id = new_user.pk
-
-                staff.save()
-
+            new_user = User.objects.create_user(username=username, password=password)
+            set_staff_role(new_user, group_name)
+            staff.username = username
+            staff.user_ID = new_user
+            staff.save()
+    except Exception as error:
+        for image_file in image_files:
+            if image_file._committed:
                 try:
-                    g = Group.objects.get(name=UserGroup)
-                    g.user_set.add(new_user.pk)
-                    g.save()
+                    image_file.delete(save=False)
+                except OSError as cleanup_error:
+                    logger.error('Failed to clean up a staff image (errno=%s)', cleanup_error.errno)
+        if isinstance(error, OSError):
+            logger.error('Staff image save failed (%s, errno=%s)', type(error).__name__, error.errno)
+            detail = 'The server could not save the staff images. Please contact your administrator.'
+        else:
+            logger.exception('Staff creation failed')
+            detail = 'The server could not create the staff account. Please contact your administrator.'
+        return JsonResponse({'message': 'error', 'detail': detail}, status=500)
 
-                except:
-                    g = Group()
-                    g.name = UserGroup
-                    g.save()
-                    g.user_set.add(new_user.pk)
-                    g.save()
-            return JsonResponse({'message': 'success'}, safe=False)
-        except:
-            return JsonResponse({'message': 'error'}, safe=False)
+    return JsonResponse({'message': 'success'})
 
 
 #
@@ -311,7 +312,7 @@ class StaffUserListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             images = '<img class="ui avatar image" src="{}">'.format(item.photo.thumbnail.url)
             if 'Admin' in group_names:
@@ -392,6 +393,8 @@ def get_staff_user_detail(request):
 
 @transaction.atomic
 @csrf_exempt
+@check_group('Admin', 'Moderator')
+@is_activated()
 def edit_staff_api(request):
     if request.method == 'POST':
         try:
@@ -437,20 +440,10 @@ def edit_staff_api(request):
             else:
                 new_user.is_active = False
             new_user.save()
-            new_user.groups.clear()
-            try:
-                g = Group.objects.get(name=UserGroup)
-                g.user_set.add(new_user.pk)
-                g.save()
-
-            except:
-                g = Group()
-                g.name = UserGroup
-                g.save()
-                g.user_set.add(new_user.pk)
-                g.save()
+            set_staff_role(new_user, UserGroup)
             return JsonResponse({'message': 'success'}, safe=False)
-        except:
+        except Exception:
+            transaction.set_rollback(True)
             return JsonResponse({'message': 'error'}, safe=False)
 
 
@@ -512,7 +505,7 @@ class PartyGroupListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
                 action = '''<button  data-inverted="" data-tooltip="Edit Detail" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick = "GetUserDetails('{}')" class="ui circular facebook icon button green">
@@ -612,7 +605,7 @@ class BankListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -745,7 +738,7 @@ def generate_party_users_api(request):
         if not request.user.is_authenticated:
             return JsonResponse({'message': 'unauthorized'}, status=401, safe=False)
 
-        if not _request_group_names(request).intersection({'Admin', 'Moderator'}):
+        if not request_group_names(request).intersection({'Admin', 'Moderator'}):
             return JsonResponse({'message': 'forbidden'}, status=403, safe=False)
 
         try:
@@ -815,7 +808,7 @@ class PartyListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -1130,7 +1123,7 @@ def add_collection_by_admin_api(request):
             obj.paymentID = str(obj.pk).zfill(8)
             # obj.collectionDateTime = obj.datetime
             obj.save()
-            if 'Admin' in _request_group_names(request):
+            if PROPRIETOR_ADMIN in request_group_names(request):
                 try:
                     obj.isApproved = True
                     obj.approvedBy_id = user.pk
@@ -1177,7 +1170,7 @@ def edit_collection_by_admin_api(request):
             cus = Party.objects.select_related().get(pk=int(party))
 
             obj = Collection.objects.get(pk=int(ID))
-            request_groups = _request_group_names(request)
+            request_groups = request_group_names(request)
             if 'Admin' in request_groups or 'Moderator' in request_groups:
                 obj.partyID_id = cus.pk
                 obj.modeOfPayment = paymentMode
@@ -1249,7 +1242,7 @@ class CollectionByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             # action = '''<button  data-inverted="" data-tooltip="Edit Detail" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick = "GetUserDetails('{}')" class="ui circular facebook icon button green">
             #         <i class="pen icon"></i>
@@ -1340,19 +1333,20 @@ class CollectionByAdminListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
-                action = '''<button  data-inverted="" data-tooltip="Make Approval" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick = "showConfirmationModal('{}')" class="ui circular facebook icon button purple">
-                   <i class="whatsapp icon"></i>
-                  </button>
-                  <a href="/edit_collection/{}/" data-inverted="" data-tooltip="Edit Detail" data-position="left center" data-variation="mini" style="font-size:10px;"  class="ui circular facebook icon button green">
+                action = '''<a href="/edit_collection/{}/" data-inverted="" data-tooltip="Edit Detail" data-position="left center" data-variation="mini" style="font-size:10px;"  class="ui circular facebook icon button green">
                     <i class="pen icon"></i>
                   </a>
                   <button  data-inverted="" data-tooltip="Delete" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick ="delUser('{}')" class="ui circular youtube icon button" style="margin-left: 3px">
                     <i class="trash alternate icon"></i>
-                  </button>'''.format(item.pk, item.pk, item.pk),
+                  </button>'''.format(item.pk, item.pk)
+                if PROPRIETOR_ADMIN in group_names:
+                    action = f'''<button  data-inverted="" data-tooltip="Make Approval" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick = "showConfirmationModal('{item.pk}')" class="ui circular facebook icon button purple">
+                   <i class="whatsapp icon"></i>
+                  </button>''' + action
             else:
                 action = ''' <a href="/edit_collection/{}/" data-inverted="" data-tooltip="Edit Cheque Date Only" data-position="left center" data-variation="mini" style="font-size:10px;"  class="ui circular facebook icon button green">
                     <i class="pen icon"></i>
@@ -1475,19 +1469,20 @@ class ChequeReminderCollectionListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
-                action = '''<button  data-inverted="" data-tooltip="Make Approval" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick = "showConfirmationModal('{}')" class="ui circular facebook icon button purple">
-                   <i class="whatsapp icon"></i>
-                  </button>
-                  <a href="/edit_collection/{}/" data-inverted="" data-tooltip="Edit Detail" data-position="left center" data-variation="mini" style="font-size:10px;"  class="ui circular facebook icon button green">
+                action = '''<a href="/edit_collection/{}/" data-inverted="" data-tooltip="Edit Detail" data-position="left center" data-variation="mini" style="font-size:10px;"  class="ui circular facebook icon button green">
                     <i class="pen icon"></i>
                   </a>
                   <button  data-inverted="" data-tooltip="Delete" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick ="delUser('{}')" class="ui circular youtube icon button" style="margin-left: 3px">
                     <i class="trash alternate icon"></i>
-                  </button>'''.format(item.pk, item.pk, item.pk),
+                  </button>'''.format(item.pk, item.pk)
+                if PROPRIETOR_ADMIN in group_names:
+                    action = f'''<button  data-inverted="" data-tooltip="Make Approval" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick = "showConfirmationModal('{item.pk}')" class="ui circular facebook icon button purple">
+                   <i class="whatsapp icon"></i>
+                  </button>''' + action
             else:
                 action = ''' <a href="/edit_collection/{}/" data-inverted="" data-tooltip="Edit Cheque Date Only" data-position="left center" data-variation="mini" style="font-size:10px;"  class="ui circular facebook icon button green">
                         <i class="pen icon"></i>
@@ -1557,7 +1552,9 @@ def delete_collection(request):
 
 
 @transaction.atomic
-@csrf_exempt
+@is_activated()
+@check_group(PROPRIETOR_ADMIN)
+@require_POST
 def approve_collection(request):
     if request.method == 'POST':
         try:
@@ -1802,7 +1799,7 @@ class StaffAttendanceListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if item.isLogIn == True:
                 login_time = item.loginDateTime.strftime('%I:%M %p')
@@ -1883,7 +1880,7 @@ class AdminAttendanceListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if item.isLogIn == True:
                 login_time = item.loginDateTime.strftime('%I:%M %p')
@@ -2003,7 +2000,7 @@ class MessageListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if item.status == 'Success':
                 status = '''<div class="ui tiny green label">
@@ -2116,11 +2113,9 @@ class SalesByAdminListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
-            if 'Admin' in self.request.user.groups.values_list('name',
-                                                               flat=True) or 'Moderator' in self.request.user.groups.values_list(
-                'name', flat=True):
+            if group_names.intersection({'Admin', 'Moderator'}):
 
                 action = '''<button  data-inverted="" data-tooltip="Make Approval" data-position="left center" data-variation="mini"  style="font-size:10px;" onclick = "showConfirmationModal('{}')" class="ui circular facebook icon button purple">
                <i class="whatsapp icon"></i>
@@ -2237,7 +2232,7 @@ class SalesByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -2499,9 +2494,7 @@ class CashCounterByStaffListJson(BaseDatatableView):
 
     def get_initial_queryset(self):
 
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -2539,7 +2532,7 @@ class CashCounterByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -2580,9 +2573,7 @@ class CardCounterByStaffListJson(BaseDatatableView):
                      ]
 
     def get_initial_queryset(self):
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -2621,7 +2612,7 @@ class CardCounterByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -2667,9 +2658,7 @@ class ReturnCounterByStaffListJson(BaseDatatableView):
                      ]
 
     def get_initial_queryset(self):
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -2707,7 +2696,7 @@ class ReturnCounterByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -2748,9 +2737,7 @@ class CreditCounterByStaffListJson(BaseDatatableView):
                      ]
 
     def get_initial_queryset(self):
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -2789,7 +2776,7 @@ class CreditCounterByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -2835,9 +2822,7 @@ class MixCounterByStaffListJson(BaseDatatableView):
                      ]
 
     def get_initial_queryset(self):
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -2877,7 +2862,7 @@ class MixCounterByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -2923,9 +2908,7 @@ class CollectionCounterByStaffListJson(BaseDatatableView):
                      ]
 
     def get_initial_queryset(self):
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -2963,7 +2946,7 @@ class CollectionCounterByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -3008,9 +2991,7 @@ class AdvanceCounterByStaffListJson(BaseDatatableView):
                      ]
 
     def get_initial_queryset(self):
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -3048,7 +3029,7 @@ class AdvanceCounterByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -3093,9 +3074,7 @@ class ExpenseCounterByStaffListJson(BaseDatatableView):
                      ]
 
     def get_initial_queryset(self):
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -3132,7 +3111,7 @@ class ExpenseCounterByStaffListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -3456,9 +3435,7 @@ class CashCounterCollectionListJson(BaseDatatableView):
                      ]
 
     def get_initial_queryset(self):
-        if 'Admin' in self.request.user.groups.values_list('name',
-                                                           flat=True) or 'Moderator' in self.request.user.groups.values_list(
-            'name', flat=True):
+        if request_group_names(self.request).intersection({'Admin', 'Moderator'}):
             try:
                 startDateV = self.request.GET.get("startDate")
                 endDateV = self.request.GET.get("endDate")
@@ -3499,7 +3476,7 @@ class CashCounterCollectionListJson(BaseDatatableView):
 
     def prepare_results(self, qs):
         json_data = []
-        group_names = _request_group_names(self.request)
+        group_names = request_group_names(self.request)
         for item in qs:
             if 'Admin' in group_names:
 
@@ -3574,7 +3551,7 @@ def edit_cash_counter_collection_by_admin_api(request):
             cus = Party.objects.select_related().get(pk=int(party))
 
             obj = CollectionCashCounter.objects.get(pk=int(ID))
-            request_groups = _request_group_names(request)
+            request_groups = request_group_names(request)
             if 'Admin' in request_groups or 'Moderator' in request_groups:
                 obj.partyID_id = cus.pk
                 obj.modeOfPayment = paymentMode

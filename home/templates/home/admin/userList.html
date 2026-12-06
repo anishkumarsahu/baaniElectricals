@@ -252,7 +252,7 @@
                                         <select class="ui fluid dropdown" id="UserGroup">
                                             <option value="" hidden>Group</option>
                                             {% for group in groups %}
-                                                <option value="{{ group.name }}">{{ group.name|capfirst }}</option>
+                                                <option value="{{ group }}">{{ group|capfirst }}</option>
                                             {% endfor %}
 
 
@@ -432,7 +432,7 @@
                                     <select class="ui fluid dropdown" id="UserGroupEdit">
                                         <option value="" hidden>Group</option>
                                         {% for group in groups %}
-                                            <option value="{{ group.name }}">{{ group.name|capfirst }}</option>
+                                            <option value="{{ group }}">{{ group|capfirst }}</option>
                                         {% endfor %}
 
 
@@ -633,6 +633,7 @@
                         type: 'post',
                         url: '{% url "homeApp:add_staff_api" %}',
                         data: data,
+                        dataType: 'json',
                         contentType: false,
                         cache: false,
                         processData: false,
@@ -665,11 +666,17 @@
 
                             return response;
                         },
-                        error: function () {
+                        error: function (xhr) {
+                            var message = xhr.responseJSON && xhr.responseJSON.detail;
+                            if (xhr.status === 413) {
+                                message = 'The combined upload is too large. Try smaller images for both files.';
+                            } else if (xhr.status === 403) {
+                                message = 'The request was denied. Reload the staff page and try again.';
+                            }
                             $('body')
                                 .toast({
                                     class: 'error',
-                                    message: 'An error occurred !'
+                                    message: $('<div>').text(message || 'Could not add the staff account.').html()
                                 })
                             ;
                             hideLoading();

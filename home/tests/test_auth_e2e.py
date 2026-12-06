@@ -14,7 +14,7 @@ class AuthenticationAndRBACIntegrationTests(BaseTestCase):
         self.assertTemplateUsed(response, 'home/login.html')
 
     def test_post_login_success_for_all_supported_roles(self):
-        roles = ['Admin', 'Moderator', 'Collection', 'NormalStaff', 'CashCounter', 'SalesAdmin', 'Customer']
+        roles = ['Admin', 'Proprietor Admin', 'Moderator', 'Collection', 'NormalStaff', 'CashCounter', 'SalesAdmin', 'Customer']
 
         for role in roles:
             with self.subTest(role=role):
@@ -61,6 +61,7 @@ class AuthenticationAndRBACIntegrationTests(BaseTestCase):
     def test_homepage_redirects_by_role(self):
         routing_map = [
             ('Admin', '/admin_home/'),
+            ('Proprietor Admin', '/admin_home/'),
             ('Moderator', '/admin_home/'),
             ('Collection', '/collection_home/'),
             ('NormalStaff', '/staff_home/'),
